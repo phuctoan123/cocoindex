@@ -1,8 +1,13 @@
 # Link checker ignore file (lychee)
 # Patterns to exclude from link checking to avoid false positives
 
-# internal doc links - docusaurus validates these during build
+# internal doc links (root-absolute /docs/... resolve to file:// under
+# --root-dir) - remark-link-checker validates these during the Astro build
 ^file://
+
+# internal example-walkthrough self-links - validated at build time; a newly
+# added /docs/examples/<slug>/ page 404s in CI until the site redeploys
+^https://cocoindex\.io/docs/examples/
 
 # used in the docs (as part of setup/launch instructions)
 ^http://localhost

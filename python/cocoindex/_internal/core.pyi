@@ -21,6 +21,19 @@ from cocoindex._internal.typing import StableKey as StableKey
 # Core
 ########################################################
 
+class DeadlineExceededError(TimeoutError): ...
+
+class DeadlineContext:
+    def with_timeout(self, seconds: float) -> DeadlineContext: ...
+    def check(self) -> None: ...
+    def remaining_secs(self) -> float | None: ...
+    def has_deadline(self) -> bool: ...
+
+def deadline_none() -> DeadlineContext: ...
+def testing_reset_deadline_clock() -> None: ...
+def testing_disable_deadline_clock() -> None: ...
+def testing_advance_deadline_clock(ms: int) -> None: ...
+
 # --- Symbol ---
 class Symbol:
     def __new__(cls, name: str) -> Symbol: ...
@@ -91,7 +104,18 @@ class ComponentProcessorContext:
     def initial_context_memo_states(
         self,
     ) -> dict[Fingerprint, list[Any]]: ...
-    async def next_id(self, key: StableKey | None = None) -> int: ...
+    async def next_id(
+        self, key: StableKey | None = None, *, deadline: DeadlineContext
+    ) -> int: ...
+    def begin_stats_group(
+        self,
+        title: str,
+        report_to_stdout: bool,
+        refresh_interval_secs: float | None = None,
+    ) -> tuple[ComponentProcessorContext, StatsGroupHandle]: ...
+    def end_stats_group(self) -> None: ...
+    def use_state(self, key: StableKey, initial_value: Any) -> StoredValue: ...
+    def update_user_state(self, key: StableKey, value: Any) -> StoredValue: ...
 
 # --- FnCallContext ---
 class FnCallContext:
@@ -183,11 +207,89 @@ class StablePathInfoAsyncIterator:
     def __aiter__(self) -> StablePathInfoAsyncIterator: ...
     def __anext__(self) -> Awaitable[StablePathInfo]: ...
 
+class TargetStateVersion:
+    version: int
+    state: str
+
+class ProviderGeneration:
+    provider_id: int
+    provider_schema_version: int
+
+class TargetStateInfoItemSummary:
+    target_state_path: str
+    fingerprint_path: str
+    key: StableKey
+    states: list[TargetStateVersion]
+    provider_schema_version: int
+    provider_generation: ProviderGeneration | None
+
+class StablePathDetail:
+    """Detailed information about a stable path from LMDB."""
+
+    path: StablePath
+    node_type: StablePathNodeType
+    version: int
+    processor_name: str
+    target_state_count: int
+    has_memoization: bool
+    target_state_items: list[TargetStateInfoItemSummary]
+
+class StablePathDetailAsyncIterator:
+    """Async iterator of StablePathDetail; use with async for."""
+
+    def __aiter__(self) -> StablePathDetailAsyncIterator: ...
+    def __anext__(self) -> Awaitable[StablePathDetail]: ...
+
+def iter_stable_path_details(app: App) -> StablePathDetailAsyncIterator: ...
+def iter_stable_path_details_by_name(
+    env: Environment, app_name: str
+) -> StablePathDetailAsyncIterator: ...
+def get_stable_path_detail(app: App, path: StablePath) -> StablePathDetail | None: ...
+def get_stable_path_detail_by_name(
+    env: Any, app_name: str, path: StablePath
+) -> StablePathDetail | None: ...
+def query_stable_path_details(
+    app: App,
+    path: StablePath,
+    include_children: bool,
+    recursive: bool,
+    include_parents: bool,
+) -> list[StablePathDetail]: ...
+def query_stable_path_details_by_name(
+    env: Any,
+    app_name: str,
+    path: StablePath,
+    include_children: bool,
+    recursive: bool,
+    include_parents: bool,
+) -> list[StablePathDetail]: ...
+
+class TargetStateEntry:
+    """A tracked target state entry from the inverted owner index."""
+
+    fingerprint_path: str
+    readable_path: str
+    readable_segments: list[str]
+    owner_component_path: StablePath
+    dangling: bool
+
+class TargetStateEntryAsyncIterator:
+    """Async iterator of TargetStateEntry; use with async for."""
+
+    def __aiter__(self) -> TargetStateEntryAsyncIterator: ...
+    def __anext__(self) -> Awaitable[TargetStateEntry]: ...
+
+def iter_target_states(app: App) -> TargetStateEntryAsyncIterator: ...
+def iter_target_states_by_name(
+    env: Any, app_name: str
+) -> TargetStateEntryAsyncIterator: ...
+
 # --- UpdateHandle ---
 class UpdateHandle:
     def stats_snapshot(self) -> tuple[int, bool, dict[str, dict[str, int]]]: ...
     def changed(self) -> Coroutine[Any, Any, int]: ...
     def result(self) -> Coroutine[Any, Any, StoredValue]: ...
+    def take_preview_actions(self) -> list[Any]: ...
 
 # --- DropHandle ---
 class DropHandle:
@@ -195,7 +297,14 @@ class DropHandle:
     def changed(self) -> Coroutine[Any, Any, int]: ...
     def result(self) -> Coroutine[Any, Any, None]: ...
 
-def show_progress(handle: UpdateHandle) -> Coroutine[Any, Any, StoredValue]: ...
+# --- StatsGroupHandle ---
+class StatsGroupHandle:
+    def stats_snapshot(self) -> tuple[int, bool, dict[str, dict[str, int]]]: ...
+    def changed(self) -> Coroutine[Any, Any, int]: ...
+
+def show_progress(
+    handle: UpdateHandle, refresh_interval_secs: float | None = None
+) -> Coroutine[Any, Any, StoredValue]: ...
 
 # --- App ---
 class App:
@@ -208,31 +317,59 @@ class App:
         full_reprocess: bool = False,
         host_ctx: Any = None,
         report_to_stdout: bool = False,
+        refresh_interval_secs: float | None = None,
         live: bool = False,
-    ) -> StoredValue: ...
+        preview: bool = False,
+        *,
+        deadline: DeadlineContext,
+    ) -> StoredValue | list[Any]: ...
     def update_async(
         self,
         root_processor: ComponentProcessor[T_co],
         full_reprocess: bool = False,
         live: bool = False,
+        preview: bool = False,
         host_ctx: Any = None,
+        *,
+        deadline: DeadlineContext,
     ) -> UpdateHandle: ...
-    def drop(self, host_ctx: Any = None, report_to_stdout: bool = False) -> None: ...
+    def drop(
+        self,
+        host_ctx: Any = None,
+        report_to_stdout: bool = False,
+        refresh_interval_secs: float | None = None,
+    ) -> None: ...
     def drop_async(self, host_ctx: Any = None) -> DropHandle: ...
 
 # --- LiveComponentController ---
 class LiveComponentController:
     def update_full_async(
-        self, processor: ComponentProcessor[Any]
+        self,
+        processor: ComponentProcessor[Any],
+        handler_callback: Callable[[str], Awaitable[None]] | None = None,
     ) -> Coroutine[Any, Any, None]: ...
     def update_async(
-        self, stable_path: StablePath, processor: ComponentProcessor[Any]
+        self,
+        stable_path: StablePath,
+        processor: ComponentProcessor[Any],
+        handler_callback: Callable[[str], Awaitable[None]] | None = None,
     ) -> Coroutine[Any, Any, ComponentMountHandle]: ...
     def delete_async(
-        self, stable_path: StablePath
+        self,
+        stable_path: StablePath,
+        handler_callback: Callable[[str], Awaitable[None]] | None = None,
     ) -> Coroutine[Any, Any, ComponentMountHandle]: ...
     def mark_ready_async(self) -> Coroutine[Any, Any, None]: ...
+    def read_committed_state_async(
+        self, key: StableKey
+    ) -> Coroutine[Any, Any, bytes | None]: ...
+    def write_committed_state_async(
+        self, key: StableKey, value: bytes
+    ) -> Coroutine[Any, Any, None]: ...
     def start(self, process_live_fut: Any) -> None: ...
+    def mount_inner_live_async(
+        self, stable_path: StablePath
+    ) -> Coroutine[Any, Any, tuple[LiveComponentController, ComponentMountHandle]]: ...
     @property
     def is_live(self) -> bool: ...
 
@@ -289,6 +426,7 @@ async def use_mount_async(
     stable_path: StablePath,
     comp_ctx: ComponentProcessorContext,
     fn_ctx: FnCallContext,
+    deadline: DeadlineContext,
 ) -> ComponentMountRunHandle: ...
 def declare_target_state(
     comp_ctx: ComponentProcessorContext,
@@ -320,12 +458,6 @@ async def reserve_memoization_async(
     comp_ctx: ComponentProcessorContext,
     memo_fp: Fingerprint,
 ) -> FnCallMemoGuard: ...
-
-########################################################
-# Inspect
-########################################################
-
-def list_stable_paths(app: App) -> list[StablePath]: ...
 
 ########################################################
 # Ops (Text Processing Operations)
@@ -385,14 +517,56 @@ class RecursiveSplitter:
     ) -> "RecursiveSplitter": ...
     def split(
         self,
-        text: str,
+        text: "str | CodeSource",
         chunk_size: int,
         min_chunk_size: int | None = None,
         chunk_overlap: int | None = None,
         language: str | None = None,
     ) -> list[Chunk]: ...
 
+# --- Source view (rendered, source-grounded view) ---
+class ViewSegment:
+    @property
+    def start_byte(self) -> int: ...
+    @property
+    def end_byte(self) -> int: ...
+    @property
+    def start_char_offset(self) -> int: ...
+    @property
+    def start_line(self) -> int: ...
+    @property
+    def start_column(self) -> int: ...
+    @property
+    def end_char_offset(self) -> int: ...
+    @property
+    def end_line(self) -> int: ...
+    @property
+    def end_column(self) -> int: ...
+    @property
+    def kind(self) -> str: ...
+    @property
+    def summary(self) -> str | None: ...
+    @property
+    def rendered_start(self) -> int: ...
+    @property
+    def rendered_end(self) -> int: ...
+
+class SourceView:
+    @property
+    def text(self) -> str: ...
+    @property
+    def segments(self) -> list[ViewSegment]: ...
+
+def render_ranges(source: CodeSource, ranges: list[tuple[int, int]]) -> SourceView: ...
 def detect_code_language(*, filename: str) -> str | None: ...
+
+# --- CodeSource (source text + lazily-parsed, shared AST) ---
+class CodeSource:
+    def __new__(cls, text: str, language: str | None = None) -> "CodeSource": ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def language(self) -> str | None: ...
 
 # --- PatternMatcher (from ops) ---
 class PatternMatcher:
@@ -403,6 +577,44 @@ class PatternMatcher:
     ) -> "PatternMatcher": ...
     def is_dir_included(self, path: str) -> bool: ...
     def is_file_included(self, path: str) -> bool: ...
+
+# --- Structural matching over a reusable parsed AST ---
+class CodeMatch:
+    @property
+    def kind(self) -> str: ...
+    @property
+    def chunks(self) -> list[Chunk]: ...
+    @property
+    def captures(self) -> dict[str, list[Chunk]]: ...
+
+class CodePattern:
+    def __new__(
+        cls, pattern: str, language: str, min_len: int = 3
+    ) -> "CodePattern": ...
+    @property
+    def language(self) -> str: ...
+    def might_match(self, source: str) -> bool: ...
+    def match_source(self, source: "str | CodeSource") -> list[CodeMatch]: ...
+    def match_file(self, path: str) -> "FileMatch | None": ...
+
+class FileMatch:
+    @property
+    def path(self) -> str: ...
+    @property
+    def source(self) -> "CodeSource": ...
+    @property
+    def matches(self) -> list[CodeMatch]: ...
+
+def match_code(
+    pattern: str,
+    source: "str | CodeSource",
+    language: str | None = None,
+) -> list[CodeMatch]: ...
+def index_terms(
+    source: "str | CodeSource",
+    language: str | None = None,
+    min_len: int = 3,
+) -> list[str]: ...
 
 ########################################################
 # Synchronization Primitives
@@ -497,3 +709,22 @@ class Batcher(Generic[T, R_co]):
         async_ctx: AsyncContext,
     ) -> "Batcher[T, R_co]": ...
     def run(self, input: T) -> Coroutine[Any, Any, R_co]: ...
+
+########################################################
+# Rate limiting
+########################################################
+
+# --- RateLimiter ---
+class RateLimiter:
+    """Token-bucket rate limiter (governor-based).
+
+    ``acquire(n)`` waits until ``n`` tokens are available; concurrent
+    callers are served in FIFO order. ``burst_window_secs`` sets how many
+    seconds' worth of tokens (``max_rows_per_second * burst_window_secs``)
+    may accumulate while idle.
+    """
+
+    def __new__(
+        cls, max_rows_per_second: float, burst_window_secs: float = 1.0
+    ) -> "RateLimiter": ...
+    def acquire(self, n: int = 1) -> Coroutine[Any, Any, None]: ...

@@ -6,7 +6,7 @@ description: >
   (update_full, update, delete, mark_ready) and LiveMapFeed / LiveMapView
   abstractions over event sources.
 ---
-By default, a processing component runs in **catch-up mode** — on each `app.update()`, it declares all target states and mounts all sub-components from scratch. CocoIndex handles incremental updates by skipping memoized sub-components and reconciling target states at the end, then the component exits. This works well when the dataset is small enough to scan fully each cycle.
+By default, a [processing component](../programming_guide/processing_component) runs in **catch-up mode** — on each `app.update()`, it declares all target states and mounts all sub-components from scratch. CocoIndex handles incremental updates by skipping [memoized](../programming_guide/function) sub-components and reconciling target states at the end, then the component exits. This works well when the dataset is small enough to scan fully each cycle.
 
 When the dataset is large or you need to react to changes continuously (e.g., watching a file system), you want the component itself to stay running and react incrementally. A **live component** does an initial full scan (same as catch-up mode), then keeps running and reacts to individual changes without rescanning everything.
 
@@ -38,7 +38,7 @@ CocoIndex detects a live component by checking if the class has both `process` a
 
 ## LiveComponentOperator
 
-The `operator` passed to `process_live()` provides four methods:
+The `operator` passed to `process_live()` provides five methods:
 
 | Method | Description |
 |--------|-------------|
@@ -46,10 +46,13 @@ The `operator` passed to `process_live()` provides four methods:
 | `await operator.update(subpath, fn, *args, **kwargs)` | Mount a child component incrementally. |
 | `await operator.delete(subpath)` | Delete a child component. |
 | `await operator.mark_ready()` | Signal that processing has caught up to the time `process_live()` was called. |
+| `await operator.report_exception(exc)` | Surface a `process_live`-body exception through the parent's exception handler chain. |
 
 ### `update_full()`
 
 Triggers a full processing cycle: calls `process()`, submits target states, waits for all children to be ready, and garbage-collects children that are no longer mounted. This is the same mechanism as a traditional component's update cycle.
+
+Exceptions raised inside `process()` (or its descendants) are routed through the parent's [exception handler chain](./exception_handlers#exception-handlers) — same as background `coco.mount()` failures — and **do not propagate** to the caller. This lets long-running `process_live` loops (such as periodic refreshers) keep going across transient cycle failures while still surfacing the failure to operators.
 
 ### `update()` and `delete()`
 
@@ -57,9 +60,32 @@ Mount or delete individual child components without a full scan. These are concu
 
 When multiple operations target the same subpath, only the latest one (by invocation order) takes effect.
 
+Failures in the mounted child (or in the delete itself) are routed through the parent's [exception handler chain](./exception_handlers#exception-handlers) with `mount_kind="process_live"` and `stable_path` set to the *child's* path — same shape as background `coco.mount` failures, never propagated to `handle.ready()`. The live loop is unaffected by child failures.
+
 ### `mark_ready()`
 
 Signals to the parent that the live component has caught up. The parent's `await handle.ready()` returns when `mark_ready()` is called. If `process_live()` returns without calling `mark_ready()`, it is called automatically.
+
+### `report_exception()`
+
+Routes an exception raised somewhere in `process_live`'s body — but **outside** an `update_full` / `update` / `delete` call — through the parent's [exception handler chain](./exception_handlers#exception-handlers). Use it for failures the framework can't see on its own, such as an external watcher emitting a malformed event:
+
+```python
+async def process_live(self, operator):
+    await operator.update_full()
+    await operator.mark_ready()
+    async for event in watcher.events():
+        try:
+            subpath, value = parse_event(event)
+        except ParseError as exc:
+            await operator.report_exception(exc)
+            continue
+        await operator.update(subpath, process_one, value)
+```
+
+The handler receives an `ExceptionContext` with `mount_kind="process_live"` and `stable_path` set to the live component's own path. The full Python traceback is preserved (when `exc.__traceback__` is set — i.e. for caught exceptions). Falls back to ERROR-level logging if no handler is registered.
+
+You **don't** need `report_exception` around `update_full` / `update` / `delete` themselves — those route their own errors automatically.
 
 ## Example: file system watcher
 
@@ -144,6 +170,36 @@ class ProcessAll:
 
 The key difference: the LiveComponent version can later be extended to handle incremental changes in `process_live()` without changing `process()`.
 
+## Example: periodic refresh with `coco.auto_refresh`
+
+A common pattern is "run a regular processor on a fixed schedule." `coco.auto_refresh` wraps any processor function as a LiveComponent that re-runs it on an interval — no need to write `process_live` yourself.
+
+```python
+import datetime
+import cocoindex as coco
+
+async def sync_users(db, target) -> None:
+    rows = await db.fetch_all_users()
+    for row in rows:
+        target.declare_row(row=UserRow(...))
+
+@coco.fn
+async def app_main(db, target) -> None:
+    await coco.mount(
+        coco.auto_refresh(sync_users, interval=datetime.timedelta(minutes=5)),
+        db, target,
+    )
+```
+
+Behavior:
+- The first cycle runs immediately, then `mark_ready` is signaled to the parent.
+- In live mode, the loop continues: `sleep(interval) → run process_fn → ...` with a **fixed delay** between cycles (cycles never overlap; a slow cycle just stretches the gap).
+- In catch-up mode, the first cycle runs and `auto_refresh` terminates — observationally identical to mounting `process_fn` directly. The interval is ignored.
+- Cycle failures are routed through the parent's [exception handler chain](./exception_handlers#exception-handlers) (see `update_full()` above); the loop keeps going.
+- **Each cycle reconciles target states against the previous cycle.** If `process_fn` no longer declares some target state (e.g. a row that vanished from your source table), CocoIndex automatically deletes the corresponding target — same garbage-collection model as a regular `coco.mount` re-run. You write the function as if processing from scratch each time; the framework handles the diff. See [Target State](../programming_guide/target_state) for the underlying model.
+
+The returned class's `__init__` accepts the same positional and keyword arguments as `process_fn` — anything you'd pass to `coco.mount(process_fn, ...)` you can pass to `coco.mount(coco.auto_refresh(process_fn, interval=...), ...)`.
+
 ## LiveMapFeed and LiveMapView
 :::tip
 For a user-facing introduction to live mode and when to use it, see [Live Mode](../programming_guide/live_mode). This section covers the protocol details for connector authors and advanced use cases.
@@ -194,6 +250,24 @@ To add live support to a source connector, make your source return an object tha
 - **`LiveMapView` example**: The [`localfs`](../connectors/localfs) connector's `DirWalker` — `walk_dir(..., live=True).items()` returns a `LiveMapView` backed by `watchfiles`.
 - **`LiveMapFeed` example**: The [`kafka`](../connectors/kafka) connector — `topic_as_map()` returns a `LiveMapFeed` that consumes messages from Kafka topics.
 
+### Single-subscriber contract
+
+A live feed — `LiveMapView`, `LiveMapFeed`, or `LiveStream` — is **single-subscriber**. Its `watch()` typically owns an exclusive underlying resource (a consumer subscription, an OS file watch, a single in-memory change channel) that can't be fanned out to two concurrent callers — e.g. two subscriptions would race one consumer's offset commits. So a given feed instance supports **one active `watch()` (one `mount_each`) at a time**; consuming it from two places concurrently is unsupported. Fan-out to multiple subscribers, if ever needed, belongs in a layer above the feed.
+
+Enforce this in your `watch()` with `cocoindex.connectorkits.SingleWatcherGuard`, which raises `RuntimeError` on a second concurrent call:
+
+```python
+from cocoindex.connectorkits import SingleWatcherGuard
+
+class MyView:
+    def __init__(self, ...) -> None:
+        self._watch_guard = SingleWatcherGuard("MyView")
+
+    async def watch(self, subscriber) -> None:
+        with self._watch_guard:
+            ...  # existing body
+```
+
 ## LiveStream
 
 Some change sources are not naturally keyed maps — they deliver opaque event payloads (e.g. cloud-storage event notifications, raw message buses) that the consuming connector translates into map updates on its own terms. For these, CocoIndex provides **`LiveStream`**: a keyless sibling of `LiveMapFeed` — an unkeyed sequence of messages without any "key" or "delete" semantics. Connectors typically wrap a user-supplied `LiveStream` into their own `LiveMapView` (or `LiveMapFeed`) by translating each event into the appropriate key-level operation.
@@ -218,6 +292,7 @@ A connector built on `LiveStream` typically:
 1. Accepts a user-supplied `LiveStream[...]` as a constructor argument — the user wires up the underlying transport.
 2. Wraps the stream into a `LiveMapView` (or `LiveMapFeed`): `__aiter__()` runs an initial scan if the source has scannable state; `watch()` subscribes to the stream and translates each event into `subscriber.update(key, value)` / `subscriber.delete(key)`.
 3. Lets the underlying `LiveStream` handle offset commits, readiness signaling, and back-pressure.
+4. Guards its `watch()` against concurrent subscription — see [Single-subscriber contract](#single-subscriber-contract) — with `connectorkits.SingleWatcherGuard`.
 
 **Example**: The [`oci_object_storage`](../connectors/oci_object_storage#live-bucket-watching) connector takes a `LiveStream[bytes]` (typically [`kafka.topic_as_stream(...).payloads()`](../connectors/kafka#as-a-live-stream)) and translates OCI Object Storage events into bucket-keyed updates. The Kafka connector exposes `topic_as_stream()` precisely so that downstream connectors like this one can plug into Kafka without inheriting the keyed-map semantics of `topic_as_map()`.
 

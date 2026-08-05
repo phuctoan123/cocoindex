@@ -1,89 +1,49 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
-import logging
 from collections.abc import AsyncIterable, Coroutine
+from dataclasses import dataclass
 from typing import (
     Any,
-    Awaitable,
-    Concatenate,
     Callable,
+    Concatenate,
+    Generic,
     Iterable,
-    Literal,
     ParamSpec,
     TypeVar,
+    cast,
     overload,
 )
 
 from . import core, environment
 from .app import App, AppConfig, DropHandle, UpdateHandle, show_progress
-from .update_stats import ComponentStats, UpdateSnapshot, UpdateStats, UpdateStatus
+from .deadline import (
+    DeadlineExceededError,
+    deadline_for_engine as _deadline_for_engine,
+    check_cancellation,
+    timeout,
+)
+from .update_stats import (
+    ComponentStats,
+    StatsGroupHandle,
+    UpdateSnapshot,
+    UpdateStats,
+    UpdateStatus,
+)
 from .pending_marker import ResolvesTo
 from .component_ctx import (
     ComponentSubpath,
     ExceptionContext,
     ExceptionHandler,
-    ExceptionHandlerChain,
-    MountKind,
     build_child_path,
     get_context_from_ctx,
     exception_handler,
+    stats_group,
 )
-
-_logger = logging.getLogger(__name__)
-
-
-def _resolve_handler(
-    handler_chain: ExceptionHandlerChain,
-    *,
-    env_name: str,
-    stable_path: str,
-    processor_name: str | None,
-    mount_kind: MountKind,
-    parent_stable_path: str | None,
-) -> Callable[[str], Awaitable[None]]:
-    """
-    Wrap a handler chain into a single async callable invoked by Rust.
-
-    The returned callable takes a stringified error (from Rust) and runs:
-    - innermost handler first (head of the chain)
-    - if a handler raises, calls the next outer handler with the new exception
-    - if all handlers raise, logs the original component error (built-in fallback)
-    """
-
-    async def _run(err_str: str) -> None:
-        original_exc: BaseException = RuntimeError(err_str)
-        current_exc: BaseException = original_exc
-        source: Literal["component", "handler"] = "component"
-        node: ExceptionHandlerChain | None = handler_chain
-        while node is not None:
-            ctx = ExceptionContext(
-                env_name=env_name,
-                stable_path=stable_path,
-                processor_name=processor_name,
-                mount_kind=mount_kind,
-                parent_stable_path=parent_stable_path,
-                is_background=True,
-                source=source,
-                original_exception=None if source == "component" else original_exc,
-            )
-            try:
-                ret = node.handler(current_exc, ctx)
-                if inspect.isawaitable(ret):
-                    await ret
-                return
-            except BaseException as handler_exc:
-                current_exc = handler_exc
-                source = "handler"
-                node = node.base
-        # All handlers raised — fall back to built-in log, matching the no-handler path.
-        _logger.error("component build failed:\n%s", err_str, exc_info=current_exc)
-
-    return _run
 
 
 from .stable_path import StableKey
+from .batching import RetryWithSmallerBatch
 from .function import (
     AnyCallable,
     AsyncCallable,
@@ -106,8 +66,11 @@ from .live_component import (
     LiveMapView,
     LiveMapSubscriber,
     _MountEachLiveComponent,
+    auto_refresh,
+    check_not_in_process_live,
     is_live_component_class,
 )
+from cocoindex.connectorkits import default_subpath_name as _default_subpath_name
 
 # ============================================================================
 # Re-exports from internal modules (shared types)
@@ -127,7 +90,16 @@ from .target_state import (
 from .environment import Environment, EnvironmentBuilder, LifespanFn
 from .environment import lifespan
 
-from .runner import GPU, Runner
+from .runner import (
+    GPU,
+    GPUPool,
+    GPURunner,
+    Runner,
+    configure_gpu_pool,
+    current_gpu,
+    current_gpus,
+    current_gpu_fraction,
+)
 
 from .memo_fingerprint import (
     memo_fingerprint,
@@ -135,7 +107,13 @@ from .memo_fingerprint import (
     NotMemoKeyable,
 )
 
-from .serde import unpickle_safe, serialize_by_pickle
+from .serde import (
+    unpickle_safe,
+    serialize_by_pickle,
+    make_deserialize_fn,
+    get_deserialize_fn,
+    DeserializeFn,
+)
 
 from .pending_marker import PendingS, ResolvedS, MaybePendingS
 
@@ -146,7 +124,7 @@ from .component_ctx import (
     get_component_context,
 )
 
-from .setting import Settings
+from .setting import Settings, LmdbSettings
 
 from .stable_path import ROOT_PATH, StablePath
 
@@ -170,24 +148,32 @@ _ChildHandlerT = TypeVar("_ChildHandlerT", bound="TargetHandler[Any, Any, Any] |
 class ComponentMountHandle:
     """Handle for processing unit(s) started with `mount()` or `mount_each()`. Allows waiting until ready."""
 
-    __slots__ = ("_cores", "_lock", "_ready_called")
+    __slots__ = ("_cores", "_lock", "_next_ready_index")
 
     _cores: list[core.ComponentMountHandle]
     _lock: asyncio.Lock
-    _ready_called: bool
+    _next_ready_index: int
 
     def __init__(self, core_handles: list[core.ComponentMountHandle]) -> None:
         self._cores = core_handles
         self._lock = asyncio.Lock()
-        self._ready_called = False
+        self._next_ready_index = 0
 
     async def ready(self) -> None:
         """Wait until all processing units are ready. Can be called multiple times."""
+        # Fail fast before waiting behind another ready() caller.
+        check_cancellation()
         async with self._lock:
-            if not self._ready_called:
-                for c in self._cores:
-                    await c.ready_async()
-                self._ready_called = True
+            # The deadline may have expired while we were waiting for the lock.
+            check_cancellation()
+            while self._next_ready_index < len(self._cores):
+                # ready_async() consumes the Rust handle, so if a deadline fires
+                # after this await, the next ready() call must resume here.
+                await self._cores[self._next_ready_index].ready_async()
+                self._next_ready_index += 1
+                # The child is ready; now check the caller's own timeout before
+                # it continues or waits on the next child.
+                check_cancellation()
 
 
 @overload
@@ -271,6 +257,7 @@ async def use_mount(*pos_args: Any, **kwargs: Any) -> Any:
             coco.component_subpath("setup"), declare_table_target, table_name
         )
     """
+    check_cancellation()
     if pos_args and isinstance(pos_args[0], ComponentSubpath):
         subpath = pos_args[0]
         processor_fn = pos_args[1]
@@ -278,13 +265,15 @@ async def use_mount(*pos_args: Any, **kwargs: Any) -> Any:
     else:
         processor_fn = pos_args[0]
         args = pos_args[1:]
-        name = getattr(processor_fn, "__name__", None)
+        name = _default_subpath_name(processor_fn)
         if name is None:
             raise TypeError(
                 "use_mount() requires a ComponentSubpath when the function has no "
                 "__name__. Provide an explicit subpath as the first argument."
             )
         subpath = ComponentSubpath(Symbol(name))
+
+    check_not_in_process_live("coco.use_mount")
 
     if is_live_component_class(processor_fn):
         raise TypeError(
@@ -294,15 +283,24 @@ async def use_mount(*pos_args: Any, **kwargs: Any) -> Any:
 
     parent_ctx = get_context_from_ctx()
     child_path = build_child_path(parent_ctx, subpath)
+    # One explicit value travels through core: capture once, pass to both
+    # the processor (ContextVar restore in the wrapper) and the engine call.
+    deadline_context = _deadline_for_engine()
 
     processor = create_core_component_processor(
-        processor_fn, parent_ctx._env, child_path, args, kwargs
+        processor_fn,
+        parent_ctx._env,
+        child_path,
+        args,
+        kwargs,
+        deadline_context=deadline_context,
     )
     core_handle = await core.use_mount_async(
         processor,
         child_path,
         parent_ctx._core_processor_ctx,
         parent_ctx._core_fn_call_ctx,
+        deadline_context,
     )
     pyvalue = await core_handle.result_async(parent_ctx._core_processor_ctx)
     return pyvalue.get(fn_ret_deserializer(processor_fn))
@@ -313,7 +311,16 @@ async def _mount_live_component(
     child_path: core.StablePath,
     instance: Any,
 ) -> ComponentMountHandle:
-    """Mount a pre-constructed LiveComponent instance."""
+    """Mount a pre-constructed LiveComponent instance.
+
+    Wraps `instance.process_live(operator)` in `_process_live_wrapper` so
+    `_in_process_live = True` is set inside the asyncio Task that runs
+    the body (the wrapper Coroutine inherits this `Context` value through
+    asyncio's standard Task-context inheritance, and any `coco.mount*`
+    call within will raise).
+    """
+    from .live_component import _process_live_wrapper
+
     controller, readiness_handle = await core.mount_live_async(
         child_path,
         parent_ctx._core_processor_ctx,
@@ -323,8 +330,7 @@ async def _mount_live_component(
 
     operator = LiveComponentOperator(controller, instance, parent_ctx._env, child_path)
 
-    process_live_coro = instance.process_live(operator)
-    controller.start(process_live_coro)
+    controller.start(_process_live_wrapper(instance, operator))
 
     return ComponentMountHandle([readiness_handle])
 
@@ -369,6 +375,9 @@ async def mount(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
         # With explicit subpath:
         await coco.mount(coco.component_subpath("process", filename), process_file, file, target)
     """
+    check_cancellation()
+    check_not_in_process_live("coco.mount")
+
     if pos_args and isinstance(pos_args[0], ComponentSubpath):
         subpath = pos_args[0]
         processor_fn = pos_args[1]
@@ -376,7 +385,7 @@ async def mount(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
     else:
         processor_fn = pos_args[0]
         args = pos_args[1:]
-        name = getattr(processor_fn, "__name__", None)
+        name = _default_subpath_name(processor_fn)
         if name is None:
             raise TypeError(
                 "mount() requires a ComponentSubpath when the function has no "
@@ -394,17 +403,10 @@ async def mount(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
     processor = create_core_component_processor(
         processor_fn, parent_ctx._env, child_path, args, kwargs
     )
-    resolved = (
-        _resolve_handler(
-            parent_ctx._exception_handler_chain,
-            env_name=parent_ctx._env.name,
-            stable_path=child_path.to_string(),
-            processor_name=getattr(processor_fn, "__qualname__", None),
-            mount_kind="mount",
-            parent_stable_path=parent_ctx._core_path.to_string(),
-        )
-        if parent_ctx._exception_handler_chain
-        else None
+    resolved = parent_ctx.resolve_exception_handler(
+        stable_path=child_path.to_string(),
+        processor_name=getattr(processor_fn, "__qualname__", None),
+        mount_kind="mount",
     )
     core_handle = await core.mount_async(
         processor,
@@ -454,7 +456,10 @@ async def mount_each(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
 
     Args:
         subpath: Optional component subpath. Auto-derived from fn.__name__ when omitted.
-        fn: The function to run for each item. The item value is passed as the first argument.
+        fn: The function to run for each item — the item value is passed as the
+            first argument. May also be a LiveComponent class, in which case one
+            live component instance is created per item (the item value is passed
+            as the first constructor argument, mirroring the plain-function shape).
         items: A keyed iterable of (key, value) pairs, or a LiveMapFeed/LiveMapView for live mode.
         *args: Additional arguments passed to fn after the item value.
         **kwargs: Additional keyword arguments passed to fn.
@@ -462,6 +467,9 @@ async def mount_each(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
     Returns:
         A handle that can be used to wait until all processing units are ready.
     """
+    check_cancellation()
+    check_not_in_process_live("coco.mount_each")
+
     if pos_args and isinstance(pos_args[0], ComponentSubpath):
         subpath = pos_args[0]
         fn = pos_args[1]
@@ -471,7 +479,7 @@ async def mount_each(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
         fn = pos_args[0]
         items = pos_args[1]
         extra_args = pos_args[2:]
-        name = getattr(fn, "__name__", None)
+        name = _default_subpath_name(fn)
         if name is None:
             raise TypeError(
                 "mount_each() requires a ComponentSubpath when the function has no "
@@ -479,37 +487,37 @@ async def mount_each(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
             )
         subpath = ComponentSubpath(Symbol(name))
 
-    if is_live_component_class(fn):
-        raise TypeError(
-            "LiveComponent classes cannot be used with mount_each(). "
-            "Use mount() instead."
-        )
-
     parent_ctx = get_context_from_ctx()
     child_path = build_child_path(parent_ctx, subpath)
 
     if isinstance(items, LiveMapFeed):
+        # Live data source: the per-item `fn` (whether a plain function or a
+        # LiveComponent class) is dispatched through `mount()` / `operator.update()`
+        # inside `_MountEachLiveComponent`, both of which already handle live
+        # component classes — so no special-casing of `fn` is needed here.
         instance = _MountEachLiveComponent(items, fn, extra_args, kwargs)
         return await _mount_live_component(parent_ctx, child_path, instance)
 
+    # Static data source: mount one component per item. When `fn` is a
+    # LiveComponent class, each item gets its own live component instance
+    # (same path as `mount(LiveCompClass)`, just looped per item).
+    fn_is_live = is_live_component_class(fn)
     core_handles: list[core.ComponentMountHandle] = []
 
     async def _mount_one(key: StableKey, item: Any) -> None:
         item_path = child_path.concat(key)
+        if fn_is_live:
+            instance = fn(item, *extra_args, **kwargs)
+            handle = await _mount_live_component(parent_ctx, item_path, instance)
+            core_handles.extend(handle._cores)
+            return
         processor = create_core_component_processor(
             fn, parent_ctx._env, item_path, (item, *extra_args), kwargs
         )
-        resolved = (
-            _resolve_handler(
-                parent_ctx._exception_handler_chain,
-                env_name=parent_ctx._env.name,
-                stable_path=item_path.to_string(),
-                processor_name=getattr(fn, "__qualname__", None),
-                mount_kind="mount_each",
-                parent_stable_path=parent_ctx._core_path.to_string(),
-            )
-            if parent_ctx._exception_handler_chain
-            else None
+        resolved = parent_ctx.resolve_exception_handler(
+            stable_path=item_path.to_string(),
+            processor_name=getattr(fn, "__qualname__", None),
+            mount_kind="mount_each",
         )
         core_handle = await core.mount_async(
             processor,
@@ -529,6 +537,18 @@ async def mount_each(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
     return ComponentMountHandle(core_handles)
 
 
+# Keep map task failures wrapped so a user function can return an Exception
+# object as a normal value without being confused with a failed task.
+@dataclass(frozen=True, slots=True)
+class _MapTaskSuccess(Generic[ReturnT]):
+    value: ReturnT
+
+
+@dataclass(frozen=True, slots=True)
+class _MapTaskFailure:
+    error: Exception
+
+
 async def map(
     fn: Callable[Concatenate[T, P], Coroutine[Any, Any, ReturnT]],
     items: Iterable[T] | AsyncIterable[T],
@@ -540,6 +560,10 @@ async def map(
     No processing components are created — this is pure concurrent execution
     (async tasks) within the current component.
 
+    Once a task is started, ``map`` waits for it to finish even if another
+    task hits a deadline. If multiple tasks fail, the first failure in input
+    order is raised.
+
     Args:
         fn: The function to apply to each item. The item is passed as the first argument.
         items: The items to iterate (sync or async).
@@ -549,15 +573,62 @@ async def map(
     Returns:
         Results from each invocation.
     """
-    tasks: list[asyncio.Task[ReturnT]] = []
+    check_cancellation()
+
+    async def _run_one(item: T) -> _MapTaskSuccess[ReturnT] | _MapTaskFailure:
+        try:
+            # A task may start after the caller's deadline moved forward while
+            # earlier tasks were being scheduled.
+            check_cancellation()
+            result = await fn(item, *args, **kwargs)
+            # Do not let a value returned after the deadline look successful to
+            # the map caller.
+            check_cancellation()
+            return _MapTaskSuccess(result)
+        except Exception as exc:
+            return _MapTaskFailure(exc)
+
+    # Keep handles for every task that made it into the TaskGroup, so schedule
+    # failures do not prevent us from draining already-started work.
+    tasks: list[asyncio.Task[_MapTaskSuccess[ReturnT] | _MapTaskFailure]] = []
+    # Raised after the TaskGroup exits, so started tasks finish first.
+    schedule_error: Exception | None = None
+
     async with asyncio.TaskGroup() as tg:
-        if isinstance(items, AsyncIterable):
-            async for item in items:
-                tasks.append(tg.create_task(fn(item, *args, **kwargs)))
-        else:
-            for item in items:
-                tasks.append(tg.create_task(fn(item, *args, **kwargs)))
-    return [t.result() for t in tasks]
+
+        def _schedule_one(item: T) -> None:
+            # Fail before enqueueing new work. Already-started tasks are still
+            # drained by the TaskGroup below.
+            check_cancellation()
+            tasks.append(tg.create_task(_run_one(item)))
+
+        try:
+            if isinstance(items, AsyncIterable):
+                async for item in items:
+                    _schedule_one(item)
+            else:
+                for item in items:
+                    _schedule_one(item)
+        except Exception as exc:
+            schedule_error = exc
+
+    results = [task.result() for task in tasks]
+
+    if schedule_error is not None:
+        raise schedule_error
+
+    for outcome in results:
+        if not isinstance(outcome, _MapTaskFailure):
+            continue
+        if isinstance(outcome.error, DeadlineExceededError):
+            raise DeadlineExceededError(
+                "CocoIndex timeout deadline exceeded"
+            ) from outcome.error
+        raise outcome.error
+    # All started tasks completed successfully; check the caller's deadline
+    # before returning their values.
+    check_cancellation()
+    return [cast(_MapTaskSuccess[ReturnT], outcome).value for outcome in results]
 
 
 _MOUNT_TARGET_SYMBOL = Symbol("cocoindex/mount_target")
@@ -588,6 +659,7 @@ async def mount_target(
             target_db.table_target(table_name=TABLE_NAME, table_schema=schema)
         )
     """
+    check_cancellation()
     subpath = ComponentSubpath(_MOUNT_TARGET_SYMBOL) / (
         *target_state._provider._core.stable_key_chain(),
         target_state._key,
@@ -663,6 +735,157 @@ def runtime() -> _DualModeRuntime:
 
 
 # ============================================================================
+# use_state
+# ============================================================================
+
+_StateT = TypeVar("_StateT")
+
+# State has no static type hint (the handle is generic), so decode as Any.
+_DESERIALIZE_ANY = make_deserialize_fn(Any)
+
+
+class StateHandle(Generic[_StateT]):
+    """
+    Handle for a persistent per-component state value.
+
+    Returned by `coco.use_state()`. Read the current value via `.value`;
+    assign to `.value` to persist a new value for the next run.
+    """
+
+    __slots__ = ("_key", "_stored", "_deserializer", "_core_processor_ctx")
+
+    def __init__(
+        self,
+        key: StableKey,
+        stored: core.StoredValue,
+        deserializer: DeserializeFn,
+        core_processor_ctx: core.ComponentProcessorContext,
+    ) -> None:
+        self._key = key
+        self._stored = stored
+        self._deserializer = deserializer
+        self._core_processor_ctx = core_processor_ctx
+
+    @property
+    def value(self) -> _StateT:
+        # Lazy read: object-backed returns directly; bytes-backed deserializes once, cached.
+        return self._stored.get(self._deserializer)  # type: ignore[no-any-return]
+
+    @value.setter
+    def value(self, new_value: _StateT) -> None:
+        # Hand the object to Rust without serializing (serialization is deferred
+        # to commit). Keep the returned object-backed cell so later in-run reads
+        # return this value directly.
+        self._stored = self._core_processor_ctx.update_user_state(self._key, new_value)
+
+
+@overload
+def use_state(key: StableKey, initial_value: Any = None) -> StateHandle[Any]: ...
+@overload
+def use_state(
+    key: StableKey,
+    initial_value: _StateT | None = None,
+    *,
+    type_hint: type[_StateT],
+) -> StateHandle[_StateT]: ...
+def use_state(
+    key: StableKey,
+    initial_value: Any = None,
+    *,
+    type_hint: type[Any] | None = None,
+) -> StateHandle[Any]:
+    """
+    Declare a persistent state for the current component.
+
+    On the first run, the returned handle's `.value` is `initial_value`
+    (or `None` if omitted). On subsequent runs, `.value` is the value
+    stored at the end of the previous run. Assign to `handle.value`
+    during the run to persist a new value.
+
+    The value is serialized lazily, once, when the component commits — not at
+    assignment. Two consequences: (1) if the value is not serializable, the
+    error surfaces at commit (identifying the state key) rather than at the
+    `handle.value = ...` line; (2) the persisted value reflects the object as it
+    is at commit, so mutating it in place after assignment is captured.
+
+    Args:
+        key: Unique StableKey within this component (None, bool, int, str,
+             bytes, uuid.UUID, Symbol, or a tuple of these). Must be declared
+             at most once per component run.
+        initial_value: Value to use when no stored state exists for `key`.
+                       Defaults to `None`.
+        type_hint: Optional type to deserialize the stored value into. When
+                   provided, `.value` is decoded via the registered
+                   serialization framework (msgspec for dataclasses /
+                   NamedTuples / msgspec.Structs / primitives, pickle for
+                   types decorated with ``@coco.serialize_by_pickle``, pydantic
+                   for ``BaseModel`` subclasses). When omitted, the value is
+                   decoded generically (``Any``) — i.e. whatever object the
+                   deserializer produces from the stored bytes.
+
+    Returns:
+        A StateHandle wrapping the current value.
+
+    Raises:
+        RuntimeError: In the following cases, which surface as component build
+                      failures — logged by default but not propagated to
+                      `app.update()` unless a custom exception handler re-raises:
+
+                      - Inside a `with coco.component_subpath()` block: state
+                        is owned by the component's stable path, not the shifted
+                        subpath, so the key would silently read/write under the
+                        wrong identity.
+                      - Inside a memoized function body: on a cache hit the body
+                        is skipped entirely, so the key would never be declared
+                        and would be garbage-collected as stale on the next commit.
+                      - If `key` is declared more than once in the same component
+                        run: each key maps to exactly one state slot; a second
+                        declaration would be ambiguous.
+
+    Example::
+
+        # Plain (value typed as Any)
+        counter = coco.use_state("counter", 0)
+
+        # Typed — handle.value is Cursor, with full type inference
+        @dataclass
+        class Cursor:
+            pos: int
+            tag: str
+
+        cur = coco.use_state("cursor", type_hint=Cursor, initial_value=Cursor(0, "init"))
+        cur.value.pos += 1
+        cur.value = Cursor(cur.value.pos, "next")
+    """
+    ctx = get_context_from_ctx()
+    if ctx._core_path != ctx._core_processor_ctx.stable_path:
+        raise RuntimeError(
+            "coco.use_state() cannot be called inside a `with coco.component_subpath()` block"
+        )
+
+    if ctx._in_memo_fn:
+        raise RuntimeError(
+            "coco.use_state() cannot be called inside a memoized function"
+        )
+    try:
+        # initial_value passed unserialized; engine core drops it if a value is
+        # already stored on the previous run for this key.
+        stored = ctx._core_processor_ctx.use_state(key, initial_value)
+    except ValueError as e:
+        # Rust client errors surface as ValueError; normalize to RuntimeError so
+        # all use_state usage errors have a consistent type for callers.
+        raise RuntimeError(str(e)) from None
+    if type_hint is not None:
+        deserializer = get_deserialize_fn(
+            type_hint,  # type: ignore[arg-type]  # type objects are hashable at runtime
+            source_label=f"use_state key {key!r}",
+        )
+    else:
+        deserializer = _DESERIALIZE_ANY
+    return StateHandle(key, stored, deserializer, ctx._core_processor_ctx)
+
+
+# ============================================================================
 # __all__
 # ============================================================================
 
@@ -675,12 +898,18 @@ __all__ = [
     "show_progress",
     # .update_stats
     "ComponentStats",
+    "StatsGroupHandle",
     "UpdateSnapshot",
     "UpdateStats",
     "UpdateStatus",
     # .function
     "fn",
     "LogicTracking",
+    "timeout",
+    "check_cancellation",
+    "DeadlineExceededError",
+    # .batching
+    "RetryWithSmallerBatch",
     # .context_keys
     "ContextKey",
     "ContextProvider",
@@ -702,7 +931,13 @@ __all__ = [
     "lifespan",
     # .runner
     "GPU",
+    "GPUPool",
+    "GPURunner",
     "Runner",
+    "configure_gpu_pool",
+    "current_gpu",
+    "current_gpus",
+    "current_gpu_fraction",
     # .serde
     "unpickle_safe",
     "serialize_by_pickle",
@@ -722,10 +957,12 @@ __all__ = [
     "ExceptionHandler",
     "component_subpath",
     "exception_handler",
+    "stats_group",
     "use_context",
     "get_component_context",
     # .setting
     "Settings",
+    "LmdbSettings",
     # .stable_path
     "ROOT_PATH",
     "StablePath",
@@ -742,6 +979,10 @@ __all__ = [
     "LiveMapFeed",
     "LiveMapView",
     "LiveMapSubscriber",
+    "auto_refresh",
+    # use_state
+    "StateHandle",
+    "use_state",
     # Mount APIs
     "ComponentMountHandle",
     "mount",

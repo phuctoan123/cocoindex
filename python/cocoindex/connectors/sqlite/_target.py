@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime
 import decimal
 import json
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -143,6 +144,22 @@ class Vec0TableDef(msgspec.Struct, frozen=True):
 
 # SQLite has a limit of 999 variables per query (SQLITE_MAX_VARIABLE_NUMBER)
 _BIND_LIMIT: int = 999
+
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_identifier(name: str, kind: str = "identifier") -> None:
+    """Reject identifiers outside the unquoted-identifier allow-list.
+
+    SQLite identifiers are quoted with double quotes when interpolated, but
+    quoting alone does not prevent injection if the input itself contains a
+    double-quote character. Mirroring the Doris connector's approach
+    (CVE-2026-28438), we error out immediately on anything that isn't a plain
+    unquoted identifier.
+    """
+    if not isinstance(name, str) or not _IDENTIFIER_RE.match(name):
+        raise ValueError(f"Invalid {kind}: {name!r}")
 
 
 def _qualified_table_name(table_name: str) -> str:
@@ -355,9 +372,11 @@ class TableSchema(Generic[RowT]):
         record_info = RecordType(record_type)
         columns: dict[str, ColumnDef] = {}
 
-        for field in record_info.fields:
-            override = column_overrides.get(field.name) if column_overrides else None
-            type_info = analyze_type_info(field.type_hint)
+        for rec_field in record_info.fields:
+            override = (
+                column_overrides.get(rec_field.name) if column_overrides else None
+            )
+            type_info = analyze_type_info(rec_field.type_hint)
 
             all_annotations = []
             if override is not None:
@@ -384,10 +403,10 @@ class TableSchema(Generic[RowT]):
                 )
             else:
                 type_mapping = await _get_type_mapping(
-                    field.type_hint, vector_schema=vector_schema
+                    rec_field.type_hint, vector_schema=vector_schema
                 )
 
-            columns[field.name] = ColumnDef(
+            columns[rec_field.name] = ColumnDef(
                 type=type_mapping.sqlite_type.strip(),
                 nullable=type_info.nullable,
                 encoder=type_mapping.encoder,
@@ -821,25 +840,37 @@ def _apply_column_actions(
                     f"ALTER TABLE {qualified_name} "
                     f'ADD COLUMN "{col_name}" {desired_col.type}{nullable}'
                 )
-            except sqlite3.OperationalError:
-                # Column might already exist (upsert case)
-                pass
+            except sqlite3.OperationalError as e:
+                # Only ignore if column already exists (e.g. upsert / idempotent re-run)
+                if "duplicate column name" in str(e).lower():
+                    pass
+                else:
+                    raise RuntimeError(
+                        f"Failed to add column {col_name!r} to SQLite table {table_name!r}: {e}"
+                    ) from e
             continue
 
         if action == "replace":
             # SQLite doesn't support ALTER COLUMN TYPE directly.
-            # For type changes, we'd need to recreate the table.
-            # For now, we'll drop and re-add if possible.
+            # For type changes, attempt to drop and re-add column.
             try:
                 conn.execute(f'ALTER TABLE {qualified_name} DROP COLUMN "{col_name}"')
-                nullable = "" if desired_col.nullable else " NOT NULL"
+            except sqlite3.OperationalError:
+                pass
+            nullable = "" if desired_col.nullable else " NOT NULL"
+            try:
                 conn.execute(
                     f"ALTER TABLE {qualified_name} "
                     f'ADD COLUMN "{col_name}" {desired_col.type}{nullable}'
                 )
-            except sqlite3.OperationalError:
-                # Can't modify column - skip
-                pass
+            except sqlite3.OperationalError as e:
+                if "duplicate column name" in str(e).lower():
+                    pass
+                else:
+                    raise RuntimeError(
+                        f"Failed to replace column {col_name!r} in SQLite table {table_name!r}: {e}"
+                    ) from e
+            continue
 
 
 def _apply_table_actions(
@@ -1038,12 +1069,22 @@ class TableTarget(
 
         Args:
             row: A row object (dict, dataclass, NamedTuple, or Pydantic model).
-                 Must include all primary key columns.
+                 Must include all primary key columns with non-None values.
+                 Dict rows may omit nullable non-primary-key columns; omitted values
+                 are written as NULL.
         """
         row_dict = self._row_to_dict(row)
-        # Extract primary key values
-        pk_values = tuple(row_dict[pk] for pk in self._table_schema.primary_key)
-        coco.declare_target_state(self._provider.target_state(pk_values, row_dict))
+        pk_values: list[Any] = []
+        for pk in self._table_schema.primary_key:
+            if isinstance(row, dict) and pk not in row:
+                raise ValueError(f"SQLite row is missing primary key column {pk!r}")
+            pk_value = row_dict[pk]
+            if pk_value is None:
+                raise ValueError(f"SQLite primary key column {pk!r} cannot be None")
+            pk_values.append(pk_value)
+        coco.declare_target_state(
+            self._provider.target_state(tuple(pk_values), row_dict)
+        )
 
     def _row_to_dict(self, row: RowT) -> dict[str, Any]:
         """
@@ -1129,6 +1170,10 @@ def table_target(
     Returns:
         A TargetState that can be passed to ``mount_target()``.
     """
+    _validate_identifier(table_name, "table name")
+    for col_name in table_schema.columns:
+        _validate_identifier(col_name, "column name")
+
     if isinstance(virtual_table_def, Vec0TableDef):
         managed_conn = coco.use_context(db)
         _validate_vec0_config(table_schema, virtual_table_def, managed_conn)

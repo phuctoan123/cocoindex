@@ -36,7 +36,35 @@ jobs:
           RUSTC_WRAPPER: "sccache"
 
         steps:
-        - uses: actions/checkout@v6
+        # GitHub guarantees only ~14 GB free on Linux runners, and a push to a
+        # release branch runs `prek --all-files` -- every hook, including the
+        # `cargo check` over the external example/benchmark workspaces -- so the
+        # combined `target/` trees crowd the root volume. `CARGO_INCREMENTAL=0`
+        # and `-C debuginfo=0` below already keep `target/` as small as it gets,
+        # so the remaining headroom has to come from the runner image itself.
+        # Reclaiming the preinstalled runtimes we never use buys ~20 GB.
+        #
+        # `large-packages` is the apt-get path: it dominates this action's
+        # runtime for a comparatively small win, so it stays off. `tool-cache`
+        # (default false) must stay off too -- it deletes $AGENT_TOOLSDIRECTORY,
+        # which is where the sccache/protoc/Python/prek steps below live.
+        - name: Free disk space
+          if: runner.os == 'Linux'
+          uses: jlumbroso/free-disk-space@v1.3.1
+          with:
+            android: true
+            dotnet: true
+            haskell: true
+            docker-images: true
+            large-packages: false
+            tool-cache: false
+
+        - name: Disable Git autocrlf on Windows
+          if: runner.os == 'Windows'
+          shell: bash
+          run: git config --global core.autocrlf false
+
+        - uses: actions/checkout@v7
           with:
             fetch-depth: 1
 
@@ -48,7 +76,15 @@ jobs:
 
         - run: rustup toolchain install stable --profile minimal
 
-        - uses: actions/setup-python@v6
+        # `protoc` is needed to build the Rust examples that enable the LanceDB
+        # (`lance-encoding`) and Qdrant (`qdrant-client`) features, which compile
+        # protobufs via `prost-build`. Cross-platform across the test matrix.
+        - name: Install protoc
+          uses: arduino/setup-protoc@v3
+          with:
+            repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+        - uses: actions/setup-python@v7
           id: setup_python
           with:
             python-version: ${{ matrix.platform.python-version }}
@@ -72,13 +108,14 @@ jobs:
         - name: Install uv
           uses: astral-sh/setup-uv@v7
 
-        - name: Remove .python-version if exists
-          # Ensure uv uses Python from PATH (set by setup-python) rather than a pinned version
-          shell: bash
-          run: rm -f .python-version
-
         - name: Sync Python dependencies
-          run: uv sync --no-dev --group ci --no-install-project
+          shell: bash
+          run: |
+            uv sync \
+              --python "$(python -c 'import sys; print(sys.executable)')" \
+              --no-dev \
+              --group ci \
+              --no-install-project
 
         - name: Install prek
           uses: j178/prek-action@v2
@@ -96,8 +133,14 @@ jobs:
 
             if [[ "${{ github.event_name }}" == "pull_request" ]]; then
               echo "Running prek on PR diff against target branch: ${{ github.base_ref }}"
+              # Fetch both diff endpoints: origin/<base> and the to-ref commit.
+              # The shallow checkout only guarantees the to-ref's tree, not the
+              # commit as a named object; without fetching <sha> explicitly,
+              # prek's `git diff origin/<base>..<sha>` can fail with "bad
+              # revision" (e.g. when the PR merges while this run is in flight).
               git fetch --no-tags --prune --depth=1 origin \
-                "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+                "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}" \
+                "${{ github.sha }}"
 
               prek run \
                 --from-ref "origin/${{ github.base_ref }}" \
@@ -118,16 +161,13 @@ jobs:
     validate-3p-notices:
         runs-on: ubuntu-latest
         steps:
-        - uses: actions/checkout@v6
+        - uses: actions/checkout@v7
           with:
             fetch-depth: 1
         - name: Install Rust toolchain
           uses: dtolnay/rust-toolchain@stable
-        - uses: taiki-e/install-action@v2
-          with:
-            tool: cargo-binstall
         - name: Install cargo-about
-          run: cargo binstall -y cargo-about
+          run: cargo install cargo-about --features cli --locked
         - name: Validate third-party notices (dry-run)
           shell: bash
           run: |

@@ -1,14 +1,18 @@
 use crate::fingerprint::PyFingerprint;
 use crate::function::context_initial_states_to_pydict;
 use crate::prelude::*;
+
+use crate::deadline::PyDeadlineContext;
 use crate::stable_path::PyStableKey;
 
+use crate::app::PyStatsGroupHandle;
+use crate::value::PyStoredValue;
 use crate::{environment::PyEnvironment, stable_path::PyStablePath};
 use cocoindex_core::engine::context::{ComponentProcessorContext, FnCallContext};
 use pyo3::types::PyDict;
 use pyo3_async_runtimes::tokio::future_into_py;
 
-#[pyclass(name = "ComponentProcessorContext")]
+#[pyclass(name = "ComponentProcessorContext", from_py_object)]
 #[derive(Clone)]
 pub struct PyComponentProcessorContext(pub ComponentProcessorContext<PyEngineProfile>);
 
@@ -34,6 +38,31 @@ impl PyComponentProcessorContext {
         Ok(())
     }
 
+    /// Open a stats group rooted at this context. Returns the derived context
+    /// (whose mounts aggregate into the group, split out of the enclosing
+    /// scope) and a `StatsGroupHandle` for `stats()`/`watch()`.
+    #[pyo3(signature = (title, report_to_stdout, refresh_interval_secs=None))]
+    fn begin_stats_group(
+        &self,
+        title: String,
+        report_to_stdout: bool,
+        refresh_interval_secs: Option<f64>,
+    ) -> (PyComponentProcessorContext, PyStatsGroupHandle) {
+        let (derived, stats) =
+            self.0
+                .begin_stats_group(title, report_to_stdout, refresh_interval_secs);
+        (
+            PyComponentProcessorContext(derived),
+            PyStatsGroupHandle::new(stats),
+        )
+    }
+
+    /// Close the group (stop registering members). Non-blocking — readiness
+    /// resolves asynchronously once the members finish.
+    fn end_stats_group(&self) {
+        self.0.end_stats_group();
+    }
+
     /// Collect eager initial memo states for the change-detection context fingerprints
     /// observed so far on this component (from `logic_deps`). Returns a
     /// `dict[Fingerprint, list[Any]]` directly — fingerprints with no
@@ -55,20 +84,67 @@ impl PyComponentProcessorContext {
     ///
     /// Returns:
     ///     A coroutine that resolves to the next unique ID as an integer.
-    #[pyo3(signature = (key=None))]
+    #[pyo3(signature = (key=None, *, deadline))]
     fn next_id<'py>(
         &self,
         py: Python<'py>,
         key: Option<PyStableKey>,
+        deadline: PyDeadlineContext,
     ) -> PyResult<Bound<'py, PyAny>> {
         let app_ctx = self.0.app_ctx().clone();
+        // Required hand-off: the caller's current (possibly narrowed) scope,
+        // not this ctx's mount-time base. See deadline_for_engine() in the
+        // Python SDK.
+        let deadline = deadline.0;
         future_into_py(py, async move {
             let id = app_ctx
-                .next_id(key.as_ref().map(|k| &k.0))
+                .next_id(key.as_ref().map(|k| &k.0), deadline)
                 .await
                 .into_py_result()?;
             Ok(id)
         })
+    }
+
+    /// Declare a persistent state key for this component build.
+    ///
+    /// `initial_value` is wrapped in an object-backed `StoredValue` without
+    /// being serialized.
+    ///
+    /// - A value is already stored for `key` (from a previous run): the core
+    ///   returns that *bytes-backed* `StoredValue` and this run's
+    ///   `initial_value` is dropped (unserialized). Decoding those bytes back
+    ///   to a Python object is deferred until the value is actually read.
+    /// - Brand-new key (no stored value): the core keeps and returns the
+    ///   `initial_value` cell as-is (*object-backed*). It is serialized once,
+    ///   at commit (only if it survives as the component's state).
+    ///
+    /// Either way the `StoredValue` cell is returned directly, so the Python
+    /// `StateHandle` reads through it lazily: a fresh value needs no
+    /// serialize/deserialize round-trip, and a reloaded value is decoded at
+    /// most once, on first access.
+    ///
+    /// Raises if the same key is declared more than once within the same run.
+    fn use_state(&self, key: PyStableKey, initial_value: Py<PyAny>) -> PyResult<PyStoredValue> {
+        self.0
+            .use_state(key.0, PyStoredValue::new(initial_value))
+            .into_py_result()
+    }
+
+    /// Update the value for an already-declared state key.
+    ///
+    /// Wraps the raw Python object in an object-backed `StoredValue` without
+    /// serializing — serialization is deferred to commit time
+    /// (`into_flush_plan`), so repeated writes in one run cost no serialization
+    /// and only the final value is encoded once. Returns the wrapping cell so
+    /// the `StateHandle` can keep it for subsequent in-run reads.
+    ///
+    /// Raises if `key` was not declared via `use_state` in this component run.
+    fn update_user_state(&self, key: PyStableKey, value: Py<PyAny>) -> PyResult<PyStoredValue> {
+        let stored = PyStoredValue::new(value);
+        self.0
+            .update_user_state(&key.0, stored.clone())
+            .into_py_result()?;
+        Ok(stored)
     }
 }
 

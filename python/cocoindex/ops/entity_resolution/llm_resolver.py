@@ -6,11 +6,14 @@ validation-and-retry loop.
 
 from __future__ import annotations
 
+import typing as _typing
+
 import pydantic as _pydantic
 
 import cocoindex as _coco
 import instructor as _instructor
 import litellm as _litellm
+from cocoindex._internal import deadline as _deadline
 from cocoindex.ops.entity_resolution import (
     CanonicalSide as _CanonicalSide,
     PairDecision as _PairDecision,
@@ -46,6 +49,10 @@ of `matched` being null.
 """
 
 
+class _InvalidModelOutput(Exception):
+    """The model returned a `matched` value outside the candidate list."""
+
+
 class LlmPairResolver:
     """Built-in :class:`PairResolver` using ``instructor`` + ``litellm``.
 
@@ -62,7 +69,7 @@ class LlmPairResolver:
         model: str,
         entity_type: str | None = None,
         extra_guidance: str | None = None,
-        retries: int = 5,
+        retries: int = 2,
     ) -> None:
         """
         Args:
@@ -74,12 +81,14 @@ class LlmPairResolver:
             extra_guidance: Optional domain rules appended to the default
                 prompt. Do **not** include output-format instructions.
             retries: Max retries when the LLM returns an invalid ``matched``
-                value. Default 2.
+                value. Default 2. An active ``coco.timeout()`` deadline can
+                only stop retries sooner, never extend them.
         """
         self._model = model
         self._retries = retries
         self._system_prompt = _build_prompt(entity_type, extra_guidance)
         self._memo_key = _coco.memo_fingerprint((model, entity_type, extra_guidance))
+        self._client: _typing.Any | None = None
 
     @_coco.fn(memo=True, logic_tracking="self")
     async def __call__(
@@ -94,17 +103,13 @@ class LlmPairResolver:
             + "\n".join(f"  - {c!r}" for c in candidates)
         )
 
-        client = _instructor.from_litellm(
-            _litellm.acompletion, mode=_instructor.Mode.JSON
-        )
-
         messages: list[dict[str, str]] = [
             {"role": "system", "content": self._system_prompt},
             {"role": "user", "content": user_message},
         ]
 
-        for attempt in range(1 + self._retries):
-            result = await client.chat.completions.create(
+        async def _attempt() -> _PairDecision:
+            result = await self._get_client().chat.completions.create(
                 model=self._model,
                 response_model=_LlmResponse,
                 messages=messages,
@@ -119,11 +124,47 @@ class LlmPairResolver:
             )
             messages.append({"role": "assistant", "content": result.model_dump_json()})
             messages.append({"role": "user", "content": feedback})
+            raise _InvalidModelOutput(feedback)
 
-        return _PairDecision()
+        # Retry invalid model output up to the fixed cap. An active CocoIndex
+        # deadline can only stop retries sooner, never extend them. Historical
+        # behavior retries immediately, so the backoff is zero.
+        try:
+            return await _deadline.retry_transient(
+                _attempt,
+                retry_on=(_InvalidModelOutput,),
+                max_attempts=1 + self._retries,
+                backoff=lambda _attempt_index: 0.0,
+            )
+        except _InvalidModelOutput:
+            # Exhausted the cap without a valid answer: keep the public
+            # contract of returning an empty decision instead of raising.
+            return _PairDecision()
 
     def __coco_memo_key__(self) -> object:
         return self._memo_key
+
+    def __getstate__(self) -> dict[str, _typing.Any]:
+        return {
+            "model": self._model,
+            "retries": self._retries,
+            "system_prompt": self._system_prompt,
+            "memo_key": self._memo_key,
+        }
+
+    def __setstate__(self, state: dict[str, _typing.Any]) -> None:
+        self._model = state["model"]
+        self._retries = state["retries"]
+        self._system_prompt = state["system_prompt"]
+        self._memo_key = state["memo_key"]
+        self._client = None
+
+    def _get_client(self) -> _typing.Any:
+        if self._client is None:
+            self._client = _instructor.from_litellm(
+                _litellm.acompletion, mode=_instructor.Mode.JSON
+            )
+        return self._client
 
 
 def _build_prompt(entity_type: str | None, extra_guidance: str | None) -> str:

@@ -1,6 +1,7 @@
 pub mod app;
 pub mod component;
 pub mod context;
+pub mod deadline;
 pub mod environment;
 pub mod execution;
 pub mod function;
@@ -12,4 +13,3 @@ pub mod progress_display;
 pub mod runtime;
 pub mod stats;
 pub mod target_state;
-pub mod txn_batcher;

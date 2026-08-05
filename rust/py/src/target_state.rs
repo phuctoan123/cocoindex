@@ -1,10 +1,9 @@
-use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::sync::{LazyLock, Mutex};
 
 use cocoindex_core::engine::target_state::{
-    ChildInvalidation, ChildTargetDef, TargetActionSink, TargetHandler, TargetReconcileOutput,
-    TargetStateProvider, TargetStateProviderRegistry,
+    ChildInvalidation, ChildTargetDef, TargetActionSink, TargetActionSinkKeeper, TargetHandler,
+    TargetReconcileOutput, TargetStateProvider, TargetStateProviderRegistry,
 };
 use pyo3::types::{PyList, PySequence, PyTuple};
 
@@ -16,10 +15,13 @@ use crate::stable_path::PyStableKey;
 use crate::runtime::{PyAsyncContext, PyCallback, python_objects, wrap_target_handler};
 use crate::value::PyStoredValue;
 
-#[pyclass(name = "TargetActionSink")]
+#[pyclass(name = "TargetActionSink", from_py_object)]
 #[derive(Clone)]
 pub struct PyTargetActionSink {
-    key: usize,
+    keeper: TargetActionSinkKeeper<PyEngineProfile>,
+}
+
+pub struct PyTargetActionSinkInner {
     callback: PyCallback,
 }
 
@@ -27,32 +29,22 @@ pub struct PyTargetActionSink {
 impl PyTargetActionSink {
     #[staticmethod]
     pub fn new_sync(callback: Py<PyAny>) -> Self {
-        Self {
-            key: callback.as_ptr() as usize,
+        let inner = PyTargetActionSinkInner {
             callback: PyCallback::Sync(Arc::new(callback)),
+        };
+        Self {
+            keeper: TargetActionSinkKeeper::new(inner),
         }
     }
 
     #[staticmethod]
     pub fn new_async(callback: Py<PyAny>) -> Self {
-        Self {
-            key: callback.as_ptr() as usize,
+        let inner = PyTargetActionSinkInner {
             callback: PyCallback::Async(Arc::new(callback)),
+        };
+        Self {
+            keeper: TargetActionSinkKeeper::new(inner),
         }
-    }
-}
-
-impl PartialEq for PyTargetActionSink {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-    }
-}
-
-impl Eq for PyTargetActionSink {}
-
-impl Hash for PyTargetActionSink {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key.hash(state);
     }
 }
 
@@ -63,7 +55,7 @@ fn get_core_field(py: Python<'_>, obj: Py<PyAny>) -> PyResult<Py<PyAny>> {
 }
 
 #[async_trait]
-impl TargetActionSink<PyEngineProfile> for PyTargetActionSink {
+impl TargetActionSink<PyEngineProfile> for PyTargetActionSinkInner {
     async fn apply(
         &self,
         host_runtime_ctx: &PyAsyncContext,
@@ -108,7 +100,7 @@ impl TargetHandler<PyEngineProfile> for PyTargetHandler {
     fn reconcile(
         &self,
         key: cocoindex_core::state::stable_path::StableKey,
-        desired_effect: Option<Py<PyAny>>,
+        desired_effect: Option<&Py<PyAny>>,
         prev_possible_records: &[PyStoredValue],
         prev_may_be_missing: bool,
     ) -> Result<Option<TargetReconcileOutput<PyEngineProfile>>> {
@@ -120,12 +112,16 @@ impl TargetHandler<PyEngineProfile> for PyTargetHandler {
                     .map(|s| Py::new(py, s.clone()).unwrap()),
             )?;
             let non_existence = &python_objects().non_existence;
+            // `desired_effect` is a borrow from the engine's MutexGuard;
+            // PyO3's `.bind(py)` takes a reference, so no clone needed
+            // here. If Python retains the object across the call, its
+            // own refcounting handles the lifetime.
             let py_output = self.0.call_method(
                 py,
                 "reconcile",
                 (
                     PyStableKey(key),
-                    desired_effect.as_ref().unwrap_or(non_existence).bind(py),
+                    desired_effect.unwrap_or(non_existence).bind(py),
                     prev_possible_records,
                     prev_may_be_missing,
                 ),
@@ -152,7 +148,9 @@ impl TargetHandler<PyEngineProfile> for PyTargetHandler {
                 };
                 Some(TargetReconcileOutput {
                     action,
-                    sink: get_core_field(py, sink)?.extract::<PyTargetActionSink>(py)?,
+                    sink: get_core_field(py, sink)?
+                        .extract::<PyTargetActionSink>(py)?
+                        .keeper,
                     tracking_record: if non_existence.is(&state) {
                         None
                     } else {

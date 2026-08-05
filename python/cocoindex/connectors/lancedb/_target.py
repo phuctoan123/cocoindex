@@ -8,7 +8,9 @@ This module provides a two-level target state system for LanceDB:
 
 from __future__ import annotations
 
+import datetime as _datetime
 import json
+import logging
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -24,6 +26,7 @@ from typing_extensions import TypeVar
 
 try:
     import lancedb  # type: ignore
+    import lancedb.index as lancedb_index  # type: ignore
     import pyarrow as pa  # type: ignore
 except ImportError as e:
     raise ImportError(
@@ -51,6 +54,19 @@ from cocoindex.resources import schema as res_schema
 import msgspec
 
 from cocoindex._internal.context_keys import ContextKey, ContextProvider
+
+_logger = logging.getLogger(__name__)
+
+_MAX_SMALL_FRAGMENTS = 200
+_MAX_DELETION_FILES = 64
+_MAX_UNINDEXED_ROWS = 20_000
+_UNINDEXED_FRACTION = 0.05
+_MIN_UNINDEXED_ROWS_FOR_FRACTION = 50
+_MAX_PRUNABLE_OLD_VERSIONS = 1_000
+_DEFAULT_VERSION_PRUNE_AGE = _datetime.timedelta(days=7)
+_VERSION_PRUNE_MARGIN = _datetime.timedelta(days=1)
+_MUTATED_ROWS_BETWEEN_STATS_CHECKS = 25
+_MIN_MUTATED_ROWS_BETWEEN_OPTIMIZE_ATTEMPTS = 1_000
 
 # Type aliases
 _RowKey = tuple[Any, ...]  # Primary key values as tuple
@@ -314,11 +330,67 @@ class TableSchema(Generic[RowT]):
         return columns
 
 
+def _escape_sql_string(value: str) -> str:
+    """Escape a string for safe embedding in a DataFusion SQL string literal."""
+    return value.replace("'", "''")
+
+
+async def _drop_index_if_exists(
+    table: lancedb.table.AsyncTable, index_name: str, table_name: str
+) -> None:
+    """Drop an index by name if it currently exists on the table.
+
+    LanceDB's ``drop_index`` only detaches the index from the table; the storage
+    is reclaimed on a later stats-driven ``table.optimize()`` from the row handler.
+    """
+    existing = {idx.name for idx in await table.list_indices()}
+    if index_name not in existing:
+        _logger.debug(
+            "LanceDB index %s on table %s: nothing to drop", index_name, table_name
+        )
+        return
+    await table.drop_index(index_name)
+
+
 class _RowAction(NamedTuple):
     """Action to perform on a row."""
 
     key: _RowKey
     value: _RowValue | None  # None means delete
+    track_only: bool = False  # True means advance tracking without mutating LanceDB.
+
+
+class _OptimizeDecision(NamedTuple):
+    should: bool
+    reasons: tuple[str, ...]
+
+
+def _metadata_int(metadata: dict[str, Any], key: str) -> int:
+    value = metadata.get(key)
+    if value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _count_prunable_old_versions(versions: Sequence[dict[str, Any]]) -> int:
+    cutoff = _datetime.datetime.now(_datetime.timezone.utc) - (
+        _DEFAULT_VERSION_PRUNE_AGE + _VERSION_PRUNE_MARGIN
+    )
+    count = 0
+    for version in versions:
+        timestamp = version.get("timestamp")
+        if not isinstance(timestamp, _datetime.datetime):
+            continue
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.astimezone(_datetime.timezone.utc)
+        else:
+            timestamp = timestamp.astimezone(_datetime.timezone.utc)
+        if timestamp <= cutoff:
+            count += 1
+    return count
 
 
 class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
@@ -327,18 +399,29 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
     _conn: LanceAsyncConnection
     _table_name: str
     _table_schema: TableSchema
+    _mutated_rows_since_check: int
+    _mutated_rows_since_optimize_attempt: int
+    _stats_checked_once: bool
     _sink: coco.TargetActionSink[_RowAction]
+    _null_backfilled_columns: frozenset[str]
 
     def __init__(
         self,
         conn: LanceAsyncConnection,
         table_name: str,
         table_schema: TableSchema,
+        null_backfilled_columns: Collection[str] = (),
     ) -> None:
         self._conn = conn
         self._table_name = table_name
         self._table_schema = table_schema
+        self._mutated_rows_since_check = 0
+        self._mutated_rows_since_optimize_attempt = (
+            _MIN_MUTATED_ROWS_BETWEEN_OPTIMIZE_ATTEMPTS
+        )
+        self._stats_checked_once = False
         self._sink = coco.TargetActionSink.from_async_fn(self._apply_actions)
+        self._null_backfilled_columns = frozenset(null_backfilled_columns)
 
     async def _apply_actions(
         self, context_provider: ContextProvider, actions: Sequence[_RowAction]
@@ -352,10 +435,15 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
         deletes: list[_RowAction] = []
 
         for action in actions:
+            if action.track_only:
+                continue
             if action.value is None:
                 deletes.append(action)
             else:
                 upserts.append(action)
+
+        if not upserts and not deletes:
+            return
 
         table = await self._conn.open_table(self._table_name)
 
@@ -366,6 +454,133 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
         # Process deletes
         if deletes:
             await self._execute_deletes(table, deletes)
+
+        await self._maybe_optimize(table, mutation_count=len(upserts) + len(deletes))
+
+    def _legacy_fingerprint_for_null_backfill(
+        self, desired_state: _RowValue
+    ) -> _RowFingerprint | None:
+        """Return the pre-schema-evolution row fingerprint if this is DDL-only.
+
+        LanceDB backfills newly added columns with nulls during ``add_columns``.
+        If a row's only apparent change is one of those columns appearing as
+        ``None``, the physical row is already correct and only CocoIndex's
+        tracking record needs to move forward to the new full-row fingerprint.
+        """
+        if not self._null_backfilled_columns:
+            return None
+
+        legacy_state = dict(desired_state)
+        removed_any = False
+        for col_name in self._null_backfilled_columns:
+            if col_name not in legacy_state:
+                continue
+            if legacy_state[col_name] is not None:
+                return None
+            del legacy_state[col_name]
+            removed_any = True
+
+        if not removed_any:
+            return None
+        return fingerprint_object(legacy_state)
+
+    async def _maybe_optimize(
+        self, table: lancedb.table.AsyncTable, *, mutation_count: int
+    ) -> None:
+        """Optimize the table when durable table stats cross maintenance thresholds."""
+        self._mutated_rows_since_check += mutation_count
+        self._mutated_rows_since_optimize_attempt += mutation_count
+
+        if (
+            self._stats_checked_once
+            and self._mutated_rows_since_check < _MUTATED_ROWS_BETWEEN_STATS_CHECKS
+        ):
+            return
+
+        if (
+            self._mutated_rows_since_optimize_attempt
+            < _MIN_MUTATED_ROWS_BETWEEN_OPTIMIZE_ATTEMPTS
+        ):
+            self._mutated_rows_since_check = 0
+            return
+
+        self._stats_checked_once = True
+        self._mutated_rows_since_check = 0
+
+        try:
+            decision = await self._evaluate_optimize(table)
+        except Exception:  # pylint: disable=broad-exception-caught
+            _logger.exception(
+                "Exception evaluating LanceDB optimize decision for table %s",
+                self._table_name,
+            )
+            return
+
+        if not decision.should:
+            return
+
+        self._mutated_rows_since_optimize_attempt = 0
+        try:
+            result = await table.optimize()
+            _logger.info(
+                "Optimized LanceDB table %s (%s): %s",
+                self._table_name,
+                ", ".join(decision.reasons),
+                result,
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            _logger.exception(
+                "Exception in optimizing LanceDB table %s", self._table_name
+            )
+
+    async def _evaluate_optimize(
+        self, table: lancedb.table.AsyncTable
+    ) -> _OptimizeDecision:
+        reasons: list[str] = []
+        stats = await table.stats()
+        fragment_stats = stats["fragment_stats"]
+        num_small_fragments = fragment_stats["num_small_fragments"]
+
+        if num_small_fragments >= _MAX_SMALL_FRAGMENTS:
+            reasons.append(
+                f"small_fragments={num_small_fragments}>={_MAX_SMALL_FRAGMENTS}"
+            )
+
+        if stats["num_indices"]:
+            for idx in await table.list_indices():
+                index_stats = await table.index_stats(idx.name)
+                if index_stats is None:
+                    continue
+
+                unindexed = index_stats.num_unindexed_rows
+                indexed = index_stats.num_indexed_rows
+                relative_threshold_exceeded = (
+                    indexed > 0
+                    and unindexed >= _MIN_UNINDEXED_ROWS_FOR_FRACTION
+                    and unindexed >= _UNINDEXED_FRACTION * indexed
+                )
+                if unindexed >= _MAX_UNINDEXED_ROWS or relative_threshold_exceeded:
+                    reasons.append(
+                        f"unindexed[{idx.name}]={unindexed} (indexed={indexed})"
+                    )
+
+        versions = await table.list_versions()
+        if versions:
+            latest_metadata = versions[-1].get("metadata", {})
+            deletion_files = _metadata_int(latest_metadata, "total_deletion_files")
+            if deletion_files >= _MAX_DELETION_FILES:
+                reasons.append(
+                    f"deletion_files={deletion_files}>={_MAX_DELETION_FILES}"
+                )
+
+        prunable_versions = _count_prunable_old_versions(versions)
+        if prunable_versions >= _MAX_PRUNABLE_OLD_VERSIONS:
+            reasons.append(
+                f"prunable_old_versions={prunable_versions}>="
+                f"{_MAX_PRUNABLE_OLD_VERSIONS}"
+            )
+
+        return _OptimizeDecision(should=bool(reasons), reasons=tuple(reasons))
 
     async def _execute_upserts(
         self,
@@ -424,7 +639,7 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
                 pk_value = action.key[i]
                 # Handle different types appropriately
                 if isinstance(pk_value, str):
-                    conditions.append(f"{pk_col} = '{pk_value}'")
+                    conditions.append(f"{pk_col} = '{_escape_sql_string(pk_value)}'")
                 else:
                     conditions.append(f"{pk_col} = {pk_value}")
 
@@ -438,6 +653,14 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
             field = pa.field(col_name, col_def.type, nullable=col_def.nullable)
             fields.append(field)
         return pa.schema(fields)
+
+    def attachments(
+        self,
+    ) -> dict[str, _VectorIndexHandler | _FtsIndexHandler]:
+        return {
+            "vector_index": _VectorIndexHandler(self._conn, self._table_name),
+            "fts_index": _FtsIndexHandler(self._conn, self._table_name),
+        }
 
     def reconcile(
         self,
@@ -466,8 +689,213 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
             # No change needed
             return None
 
+        if not prev_may_be_missing and prev_possible_records:
+            legacy_fp = self._legacy_fingerprint_for_null_backfill(desired_state)
+            if legacy_fp is not None and all(
+                prev == legacy_fp for prev in prev_possible_records
+            ):
+                return coco.TargetReconcileOutput(
+                    action=_RowAction(key=key, value=None, track_only=True),
+                    sink=self._sink,
+                    tracking_record=target_fp,
+                )
+
         return coco.TargetReconcileOutput(
             action=_RowAction(key=key, value=desired_state),
+            sink=self._sink,
+            tracking_record=target_fp,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Vector Index Attachment
+# ---------------------------------------------------------------------------
+
+
+class _VectorIndexSpec(msgspec.Struct, frozen=True, array_like=True):
+    """Specification for a LanceDB vector index attachment."""
+
+    column: str
+    metric: str
+    index_type: str  # "ivf_pq" or "hnsw_pq"
+    num_partitions: int | None
+    num_sub_vectors: int | None
+    num_bits: int | None
+    m: int | None
+    ef_construction: int | None
+
+
+_VectorIndexFingerprint = bytes
+
+
+class _VectorIndexAction(NamedTuple):
+    name: str
+    spec: _VectorIndexSpec | None  # None means delete
+
+
+class _VectorIndexHandler:
+    """Handler for vector index attachment states on a LanceDB table."""
+
+    _conn: LanceAsyncConnection
+    _table_name: str
+    _sink: coco.TargetActionSink[_VectorIndexAction]
+
+    def __init__(self, conn: LanceAsyncConnection, table_name: str) -> None:
+        self._conn = conn
+        self._table_name = table_name
+        self._sink = coco.TargetActionSink.from_async_fn(self._apply_actions)
+
+    async def _apply_actions(
+        self, context_provider: ContextProvider, actions: Sequence[_VectorIndexAction]
+    ) -> None:
+        table = await self._conn.open_table(self._table_name)
+        for action in actions:
+            if action.spec is None:
+                await _drop_index_if_exists(table, action.name, self._table_name)
+            else:
+                spec = action.spec
+                if spec.index_type == "ivf_pq":
+                    index_config_kwargs: dict[str, Any] = {"distance_type": spec.metric}
+                    if spec.num_partitions is not None:
+                        index_config_kwargs["num_partitions"] = spec.num_partitions
+                    if spec.num_sub_vectors is not None:
+                        index_config_kwargs["num_sub_vectors"] = spec.num_sub_vectors
+                    if spec.num_bits is not None:
+                        index_config_kwargs["num_bits"] = spec.num_bits
+                    index_config = lancedb_index.IvfPq(**index_config_kwargs)
+                elif spec.index_type == "hnsw_pq":
+                    index_config_kwargs = {"distance_type": spec.metric}
+                    if spec.m is not None:
+                        index_config_kwargs["m"] = spec.m
+                    if spec.ef_construction is not None:
+                        index_config_kwargs["ef_construction"] = spec.ef_construction
+                    if spec.num_sub_vectors is not None:
+                        index_config_kwargs["num_sub_vectors"] = spec.num_sub_vectors
+                    if spec.num_bits is not None:
+                        index_config_kwargs["num_bits"] = spec.num_bits
+                    index_config = lancedb_index.HnswPq(**index_config_kwargs)
+                else:
+                    raise ValueError(
+                        f"Unsupported LanceDB vector index type: {spec.index_type!r}. "
+                        "Supported types are 'ivf_pq' and 'hnsw_pq'."
+                    )
+                await table.create_index(
+                    spec.column,
+                    config=index_config,
+                    replace=True,
+                    name=action.name,
+                )
+
+    def reconcile(
+        self,
+        key: coco.StableKey,
+        desired_state: _VectorIndexSpec | coco.NonExistenceType,
+        prev_possible_records: Collection[_VectorIndexFingerprint],
+        prev_may_be_missing: bool,
+        /,
+    ) -> coco.TargetReconcileOutput[_VectorIndexAction, _VectorIndexFingerprint] | None:
+        assert isinstance(key, str)
+        if coco.is_non_existence(desired_state):
+            if not prev_possible_records and not prev_may_be_missing:
+                return None
+            return coco.TargetReconcileOutput(
+                action=_VectorIndexAction(name=key, spec=None),
+                sink=self._sink,
+                tracking_record=coco.NON_EXISTENCE,
+            )
+
+        target_fp = fingerprint_object(desired_state)
+        if not prev_may_be_missing and all(
+            prev == target_fp for prev in prev_possible_records
+        ):
+            return None
+
+        return coco.TargetReconcileOutput(
+            action=_VectorIndexAction(name=key, spec=desired_state),
+            sink=self._sink,
+            tracking_record=target_fp,
+        )
+
+
+# ---------------------------------------------------------------------------
+# FTS Index Attachment
+# ---------------------------------------------------------------------------
+
+
+class _FtsIndexSpec(msgspec.Struct, frozen=True, array_like=True):
+    """Specification for a LanceDB FTS index attachment."""
+
+    column: str
+    language: str  # e.g. "English"
+    with_position: bool
+
+
+_FtsIndexFingerprint = bytes
+
+
+class _FtsIndexAction(NamedTuple):
+    name: str
+    spec: _FtsIndexSpec | None  # None means delete
+
+
+class _FtsIndexHandler:
+    """Handler for FTS index attachment states on a LanceDB table."""
+
+    _conn: LanceAsyncConnection
+    _table_name: str
+    _sink: coco.TargetActionSink[_FtsIndexAction]
+
+    def __init__(self, conn: LanceAsyncConnection, table_name: str) -> None:
+        self._conn = conn
+        self._table_name = table_name
+        self._sink = coco.TargetActionSink.from_async_fn(self._apply_actions)
+
+    async def _apply_actions(
+        self, context_provider: ContextProvider, actions: Sequence[_FtsIndexAction]
+    ) -> None:
+        table = await self._conn.open_table(self._table_name)
+        for action in actions:
+            if action.spec is None:
+                await _drop_index_if_exists(table, action.name, self._table_name)
+            else:
+                spec = action.spec
+                fts_config = lancedb_index.FTS(
+                    language=spec.language,
+                    with_position=spec.with_position,
+                )
+                await table.create_index(
+                    spec.column,
+                    config=fts_config,
+                    replace=True,
+                    name=action.name,
+                )
+
+    def reconcile(
+        self,
+        key: coco.StableKey,
+        desired_state: _FtsIndexSpec | coco.NonExistenceType,
+        prev_possible_records: Collection[_FtsIndexFingerprint],
+        prev_may_be_missing: bool,
+        /,
+    ) -> coco.TargetReconcileOutput[_FtsIndexAction, _FtsIndexFingerprint] | None:
+        assert isinstance(key, str)
+        if coco.is_non_existence(desired_state):
+            if not prev_possible_records and not prev_may_be_missing:
+                return None
+            return coco.TargetReconcileOutput(
+                action=_FtsIndexAction(name=key, spec=None),
+                sink=self._sink,
+                tracking_record=coco.NON_EXISTENCE,
+            )
+
+        target_fp = fingerprint_object(desired_state)
+        if not prev_may_be_missing and all(
+            prev == target_fp for prev in prev_possible_records
+        ):
+            return None
+
+        return coco.TargetReconcileOutput(
+            action=_FtsIndexAction(name=key, spec=desired_state),
             sink=self._sink,
             tracking_record=target_fp,
         )
@@ -544,7 +972,7 @@ class _TableAction(NamedTuple):
     key: _TableKey
     spec: _TableSpec | coco.NonExistenceType
     main_action: statediff.DiffAction | None
-    sub_actions: dict[str, statediff.DiffAction]
+    column_actions: dict[str, statediff.DiffAction]
 
 
 class _TableHandler(coco.TargetHandler[_TableSpec, _TableTrackingRecord, _RowHandler]):
@@ -584,13 +1012,22 @@ class _TableHandler(coco.TargetHandler[_TableSpec, _TableTrackingRecord, _RowHan
                     continue
 
                 spec = action.spec
-                outputs[i] = coco.ChildTargetDef(
-                    handler=_RowHandler(
-                        conn=conn,
-                        table_name=key.table_name,
-                        table_schema=spec.table_schema,
+                null_backfilled_columns: frozenset[str] = frozenset()
+                if action.main_action is None and action.column_actions:
+                    null_backfilled_columns = await self._apply_column_actions(
+                        conn,
+                        key.table_name,
+                        spec.table_schema,
+                        action.column_actions,
                     )
+
+                handler = _RowHandler(
+                    conn=conn,
+                    table_name=key.table_name,
+                    table_schema=spec.table_schema,
+                    null_backfilled_columns=null_backfilled_columns,
                 )
+                outputs[i] = coco.ChildTargetDef(handler=handler)
 
                 if action.main_action in ("insert", "upsert", "replace"):
                     await self._create_table(
@@ -599,8 +1036,6 @@ class _TableHandler(coco.TargetHandler[_TableSpec, _TableTrackingRecord, _RowHan
                         spec.table_schema,
                         if_not_exists=(action.main_action == "upsert"),
                     )
-                    continue
-
         return outputs
 
     async def _drop_table(
@@ -625,7 +1060,7 @@ class _TableHandler(coco.TargetHandler[_TableSpec, _TableTrackingRecord, _RowHan
     ) -> None:
         """Create a table."""
         # Check if table exists
-        table_names = await conn.table_names()
+        table_names = await self._list_table_names(conn)
         table_exists = table_name in table_names
 
         if table_exists and if_not_exists:
@@ -653,6 +1088,13 @@ class _TableHandler(coco.TargetHandler[_TableSpec, _TableTrackingRecord, _RowHan
         # Create table with empty data
         await conn.create_table(table_name, empty_batch, mode="overwrite")
 
+    async def _list_table_names(self, conn: LanceAsyncConnection) -> set[str]:
+        """List existing table names across LanceDB API variants."""
+        if hasattr(conn, "list_tables"):
+            response = await conn.list_tables()
+            return set(response.tables)
+        return set(await conn.table_names())
+
     def _build_pyarrow_schema(self, schema: TableSchema[Any]) -> pa.Schema:
         """Build PyArrow schema from table schema."""
         fields = []
@@ -660,6 +1102,55 @@ class _TableHandler(coco.TargetHandler[_TableSpec, _TableTrackingRecord, _RowHan
             field = pa.field(col_name, col_def.type, nullable=col_def.nullable)
             fields.append(field)
         return pa.schema(fields)
+
+    async def _apply_column_actions(
+        self,
+        conn: LanceAsyncConnection,
+        table_name: str,
+        schema: TableSchema[Any],
+        column_actions: dict[str, statediff.DiffAction],
+    ) -> frozenset[str]:
+        """Apply additive column schema changes in place."""
+        table = await conn.open_table(table_name)
+        existing_cols = set((await table.schema()).names)
+        pk_cols = set(schema.primary_key)
+        fields_to_add: list[pa.Field] = []
+        null_backfilled_columns: set[str] = set()
+
+        for sub_key, action in column_actions.items():
+            if not sub_key.startswith(_COL_SUBKEY_PREFIX):
+                raise ValueError(
+                    f"Unexpected column subkey format: {sub_key!r}, expected to start with {_COL_SUBKEY_PREFIX!r}"
+                )
+
+            col_name = sub_key[len(_COL_SUBKEY_PREFIX) :]
+            if col_name in pk_cols:
+                continue
+            if col_name in existing_cols:
+                continue
+
+            desired_col = schema.columns.get(col_name)
+            if desired_col is None:
+                continue
+
+            if action in ("insert", "upsert"):
+                fields_to_add.append(
+                    # Existing rows are backfilled with null, so additive schema
+                    # evolution must materialize the new column as nullable.
+                    pa.field(col_name, desired_col.type, nullable=True)
+                )
+                if desired_col.nullable:
+                    null_backfilled_columns.add(col_name)
+                continue
+
+            raise ValueError(
+                f"Unsupported LanceDB column action for in-place evolution: {action!r}"
+            )
+
+        if fields_to_add:
+            await table.add_columns(fields_to_add)
+            return frozenset(null_backfilled_columns)
+        return frozenset()
 
     def reconcile(
         self,
@@ -694,28 +1185,36 @@ class _TableHandler(coco.TargetHandler[_TableSpec, _TableTrackingRecord, _RowHan
         )
         main_action, sub_transitions = statediff.diff_composite(resolved)
 
-        sub_actions: dict[str, statediff.DiffAction] = {}
+        column_actions: dict[str, statediff.DiffAction] = {}
         if main_action is None:
             for sub_key, t in sub_transitions.items():
                 action = statediff.diff(t)
                 if action is not None:
-                    sub_actions[sub_key] = action
+                    column_actions[sub_key] = action
 
         # Determine child invalidation for row-level targets.
         child_invalidation: Literal["destructive", "lossy"] | None = None
         if main_action == "replace":
             # Table is dropped and recreated — all rows are destroyed.
             child_invalidation = "destructive"
-        elif main_action is None and any(a != "insert" for a in sub_actions.values()):
-            # Schema changes (other than adding new columns) may lose data.
-            child_invalidation = "lossy"
+
+        if (
+            main_action is None
+            and column_actions
+            and any(a not in ("insert", "upsert") for a in column_actions.values())
+        ):
+            # LanceDB currently only supports additive schema evolution here.
+            # Fall back to full table replacement for destructive/lossy column changes.
+            main_action = "replace"
+            child_invalidation = "destructive"
+            column_actions = {}
 
         return coco.TargetReconcileOutput(
             action=_TableAction(
                 key=key,
                 spec=desired_state,
                 main_action=main_action,
-                sub_actions=sub_actions,
+                column_actions=column_actions,
             ),
             sink=self._sink,
             tracking_record=tracking_record,
@@ -782,6 +1281,90 @@ class TableTarget(
             out[col_name] = value
         return out
 
+    def declare_vector_index(
+        self: "TableTarget[RowT]",
+        *,
+        name: str | None = None,
+        column: str,
+        metric: Literal["cosine", "l2", "dot"] = "cosine",
+        index_type: Literal["ivf_pq", "hnsw_pq"] = "ivf_pq",
+        num_partitions: int | None = None,
+        num_sub_vectors: int | None = None,
+        num_bits: int | None = None,
+        m: int | None = None,
+        ef_construction: int | None = None,
+    ) -> None:
+        """
+        Declare a vector index on a column of this LanceDB table.
+
+        Uses LanceDB's async ``create_index`` API with IVF-PQ or HNSW-PQ.
+
+        Args:
+            name: Logical index name (defaults to ``column``).
+            column: Column to index.
+            metric: Distance metric ("cosine", "l2", or "dot").
+            index_type: Index algorithm: "ivf_pq" (IVF-PQ) or "hnsw_pq" (HNSW-PQ).
+            num_partitions: (ivf_pq only) Number of IVF partitions.
+            num_sub_vectors: (ivf_pq / hnsw_pq) Number of PQ sub-vectors.
+            num_bits: (ivf_pq / hnsw_pq) Number of bits per PQ code.
+            m: (hnsw_pq only) Maximum number of HNSW edges per node.
+            ef_construction: (hnsw_pq only) Size of the HNSW candidate list during build.
+        """
+        if name is None:
+            name = column
+        if column not in self._table_schema.columns:
+            raise ValueError(
+                f"Column '{column}' not found in table schema: "
+                f"{list(self._table_schema.columns.keys())}"
+            )
+        spec = _VectorIndexSpec(
+            column=column,
+            metric=metric,
+            index_type=index_type,
+            num_partitions=num_partitions,
+            num_sub_vectors=num_sub_vectors,
+            num_bits=num_bits,
+            m=m,
+            ef_construction=ef_construction,
+        )
+        att_provider = self._provider.attachment("vector_index")
+        coco.declare_target_state(att_provider.target_state(name, spec))
+
+    def declare_fts_index(
+        self: "TableTarget[RowT]",
+        *,
+        name: str | None = None,
+        column: str,
+        language: str = "English",
+        with_position: bool = True,
+    ) -> None:
+        """
+        Declare a Full-Text Search (FTS) index on a column of this LanceDB table.
+
+        Uses LanceDB's async ``create_index`` API with native Lance FTS support
+        (not the deprecated ``create_fts_index``). Works with LanceDB OSS.
+
+        Args:
+            name: Logical index name (defaults to ``column``).
+            column: Text column to index.
+            language: Tokenizer language (e.g. "English", "Chinese").
+            with_position: Whether to store position information (enables phrase queries).
+        """
+        if name is None:
+            name = column
+        if column not in self._table_schema.columns:
+            raise ValueError(
+                f"Column '{column}' not found in table schema: "
+                f"{list(self._table_schema.columns.keys())}"
+            )
+        spec = _FtsIndexSpec(
+            column=column,
+            language=language,
+            with_position=with_position,
+        )
+        att_provider = self._provider.attachment("fts_index")
+        coco.declare_target_state(att_provider.target_state(name, spec))
+
     def __coco_memo_key__(self) -> str:
         return self._provider.memo_key
 
@@ -837,7 +1420,12 @@ def declare_table_target(
         A TableTarget that can be used to declare rows.
     """
     provider = coco.declare_target_state_with_child(
-        table_target(db, table_name, table_schema, managed_by=managed_by)
+        table_target(
+            db,
+            table_name,
+            table_schema,
+            managed_by=managed_by,
+        )
     )
     return TableTarget(provider, table_schema)
 
@@ -864,7 +1452,12 @@ async def mount_table_target(
         A TableTarget that can be used to declare rows.
     """
     provider = await coco.mount_target(
-        table_target(db, table_name, table_schema, managed_by=managed_by)
+        table_target(
+            db,
+            table_name,
+            table_schema,
+            managed_by=managed_by,
+        )
     )
     return TableTarget(provider, table_schema)
 
